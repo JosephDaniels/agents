@@ -1,11 +1,28 @@
 from dataclasses import dataclass, field
-import math
 import random
+from ..audio import SoundFX
 from ..buildings import Building
 from ..economy import VillageEconomy
 from ..fx import AttackAnim
-from ..world import Arrow, Corpse, Fish, WheatCrop
+from ..terrain import TerrainMap
+from ..world import (
+    Arrow,
+    BigRock,
+    Corpse,
+    FiberPatch,
+    Fish,
+    FishingLine,
+    Food,
+    Fruit,
+    GroundArrow,
+    GroundItem,
+    Tree,
+    WheatCrop,
+)
 from .base import Agent, dist
+from .human_combat import HumanCombatMixin
+from .human_goals import HumanGoalMixin
+from .human_needs import HumanNeedsMixin
 
 FIRST_NAMES = (
     "Greg", "Rowan", "Maren", "Torin", "Lyra", "Bram", "Sable",
@@ -52,16 +69,16 @@ class SocietyMemory:
   allies: list[int] = field(default_factory=list)
 
 
-class Human(Agent):
+class Human(HumanCombatMixin, HumanGoalMixin, HumanNeedsMixin, Agent):
   _next_id = 1
 
-  def __init__(self, x: float, y: float, home: Building):
+  def __init__(self, x: float, y: float, home: Building, faction: str = "village"):
     self.id = Human._next_id
     Human._next_id += 1
 
     self.stats = Stats.roll()
-    speed = 1.45 + (self.stats.dexterity - 10) * 0.035
-    sense = 135.0 + (self.stats.wisdom - 10) * 4.0
+    speed = 1.12 + (self.stats.dexterity - 10) * 0.022
+    sense = 165.0 + (self.stats.wisdom - 10) * 4.5
     super().__init__(x, y, speed=speed, sense_radius=sense)
 
     self.name = f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
@@ -73,10 +90,11 @@ class Human(Agent):
         if (self.job == "hunter" or self.stats.dexterity >= self.stats.strength + 2)
         else "sword"
     )
-    self.shooting_skill = max(1.0, self.stats.dexterity * 0.7 + random.uniform(0, 4))
-    self.melee_skill = max(1.0, self.stats.strength * 0.7 + random.uniform(0, 4))
+    self.shooting_skill = max(1.0, self.stats.dexterity * 0.65 + random.uniform(0, 3))
+    self.melee_skill = max(1.0, self.stats.strength * 0.7 + random.uniform(0, 3))
 
     self.home = home
+    self.mounted_horse = None
     self.food_inventory = 0
     self.carried_wheat = 0.0
     self.carried_wood = 0.0
@@ -84,15 +102,47 @@ class Human(Agent):
     self.hide_inventory = 0.0
     self.weapon_tier = 1 if self.combat_style == "sword" else 0
     self.has_bow = self.combat_style == "bow"
+    self.has_pickaxe = self.stats.strength >= 11 or random.random() < 0.45
     self.arrows_left = 8 if self.has_bow else 0
     self.attack_cooldown = 0
+    self.injury: float = 0.0
     self.social = 65.0 + (self.stats.charisma - 10) * 2.0
+    self.relations: dict[int, float] = {}
     self.memory = SocietyMemory()
     self.radius = 7
+    self._last_terrain: TerrainMap | None = None
+
+    self._init_needs_and_goals()
+    self.faction = faction
 
   @property
   def has_tool(self) -> bool:
-    return self.weapon_tier > 0 or self.has_bow
+    return self.weapon_tier > 0 or self.has_bow or self.has_pickaxe
+
+  def apply_injury(self, amount: float, source: str = "hazard") -> None:
+    self.injury = min(100.0, self.injury + amount)
+    if self.injury >= 100.0:
+      self.alive = False
+      self.activity = f"fell to injuries from {source}"
+
+  def adjust_relation(self, other: "Human", delta: float) -> None:
+    cur = self.relations.get(other.id, 0.0)
+    self.relations[other.id] = max(-100.0, min(100.0, cur + delta))
+    rev = other.relations.get(self.id, 0.0)
+    other.relations[self.id] = max(-100.0, min(100.0, rev + delta * 0.7))
+
+  def relationship_summary(self, humans: list["Human"]) -> str:
+    if not self.relations:
+      return "none"
+    by_id = {h.id: h.name.split()[0] for h in humans}
+    friends = [f"{by_id.get(k, k)}({v:+.0f})" for k, v in self.relations.items() if v >= 20]
+    rivals = [f"{by_id.get(k, k)}({v:+.0f})" for k, v in self.relations.items() if v <= -20]
+    parts = []
+    if friends:
+      parts.append("Friends: " + ", ".join(friends[:3]))
+    if rivals:
+      parts.append("Rivals: " + ", ".join(rivals[:3]))
+    return " | ".join(parts) if parts else "acquaintances"
 
   def _pick_job(self) -> str:
     scores = {
@@ -104,220 +154,187 @@ class Human(Agent):
     }
     return max(scores, key=scores.get)
 
-  def _nearest_building(self, buildings: list[Building], kind: str, completed_only: bool = True):
-    matches = [b for b in buildings if b.kind == kind and (not completed_only or b.completed)]
-    if not matches:
-      return None
-    return min(matches, key=lambda b: dist(self, b))
-
-  def _fire_aimed_arrow(self, target, arrows: list[Arrow], anims: list[AttackAnim]) -> None:
-    dx, dy = target.x - self.x, target.y - self.y
-    if math.hypot(dx, dy) == 0:
-      return
-    base_angle = math.atan2(dy, dx)
-    accuracy = min(0.96, (self.stats.dexterity * 0.035) + (self.shooting_skill * 0.025))
-    if "Sharp-Eyed" in self.traits:
-      accuracy = min(0.98, accuracy + 0.12)
-    spread = (1.0 - accuracy) * 0.55
-    shot_angle = base_angle + random.uniform(-spread, spread)
-
-    dmg = (18.0 + self.shooting_skill * 1.3 + self.level * 3.0) * (0.75 + accuracy * 0.45)
-    arrows.append(
-        Arrow(self.x, self.y, math.cos(shot_angle), math.sin(shot_angle), self.id, dmg)
-    )
-    anims.append(AttackAnim(self.x, self.y, shot_angle, "bow", ttl=12, max_ttl=12, radius=15))
-    self.arrows_left -= 1
-    self.shooting_skill = min(30.0, self.shooting_skill + 0.15)
-    self.attack_cooldown = max(75, 145 - self.stats.dexterity * 2 - int(self.shooting_skill))
-
   def update(
       self,
       humans: list["Human"],
       predators,
       livestock,
-      foods,
+      foods: list[Food],
+      fruits: list[Fruit],
+      fiber_patches: list[FiberPatch],
+      trees: list[Tree],
+      big_rocks: list[BigRock],
       wheat_crops: list[WheatCrop],
       resources,
       waters,
       fish_list: list[Fish],
+      fishing_lines: list[FishingLine],
       corpses: list[Corpse],
+      ground_arrows: list[GroundArrow],
+      ground_items: list[GroundItem],
       buildings: list[Building],
       economy: VillageEconomy,
       arrows: list[Arrow],
       anims: list[AttackAnim],
+      terrain: TerrainMap,
+      sfx: SoundFX,
       is_night: bool,
   ) -> None:
+    self._last_terrain = terrain
     if self.attack_cooldown > 0:
       self.attack_cooldown -= 1
+    if self.goal_ticks > 0:
+      self.goal_ticks -= 1
 
     con_factor = max(0.65, 1.25 - (self.stats.constitution - 10) * 0.03)
     self.decay_needs(
-        energy_rate=0.018 * con_factor,
-        hunger_rate=0.026 * con_factor,
-        thirst_rate=0.032 * con_factor,
+        energy_rate=0.014 * con_factor,
+        hunger_rate=0.021 * con_factor,
+        thirst_rate=0.025 * con_factor,
     )
-    self.social = max(0.0, self.social - 0.014)
+    self.social = max(0.0, self.social - 0.012)
+    self.fulfillment = max(0.0, self.fulfillment - 0.006)
     if not self.alive:
       return
 
-    campfire = self._nearest_building(buildings, "campfire")
-    if campfire and dist(self, campfire) < 95:
+    # Warmth from campfires / clothing / night
+    near_fire = any(
+        b.kind == "campfire" and b.completed and dist(self, b) < 135
+        for b in buildings
+    )
+    cloth_bonus = {"none": 0.0, "plant_fiber": 0.14, "wool": 0.28}[self.clothing_type]
+    if near_fire:
+      self.warmth = min(100.0, self.warmth + 0.55)
       self.safety = min(100.0, self.safety + 0.35)
-    church = self._nearest_building(buildings, "church")
-    if church and dist(self, church) < 115:
-      self.social = min(100.0, self.social + 0.18)
-      self.safety = min(100.0, self.safety + 0.25)
-    tavern = self._nearest_building(buildings, "tavern")
-    if tavern and dist(self, tavern) < 105:
-      self.energy = min(100.0, self.energy + 0.14)
-      self.social = min(100.0, self.social + 0.25)
+    else:
+      drain = (0.14 if is_night else 0.04) * max(0.35, 1.0 - cloth_bonus)
+      self.warmth = max(0.0, self.warmth - drain)
 
-    # 1. Combat
-    nearby_preds = [p for p in predators if p.alive and dist(self, p) < self.sense_radius * 1.15]
-    if nearby_preds:
-      self.safety = max(0.0, self.safety - 1.4)
-      target = min(nearby_preds, key=lambda p: dist(self, p))
-      d = dist(self, target)
-      ang = math.atan2(target.y - self.y, target.x - self.x)
-
-      if self.combat_style == "bow" and self.has_bow and self.arrows_left > 0 and d > 42:
-        self.state = "shoot_bow"
-        self.activity = f"currently shooting a bow at {target.species}"
-        if self.attack_cooldown == 0:
-          self._fire_aimed_arrow(target, arrows, anims)
-        if d < 115:
-          self.steer_away(target.x, target.y, 1.0)
-        self.move(0.95)
-        return
-
-      brave = self.job == "guard" or "Brave" in self.traits or self.combat_style == "sword"
-      if (self.weapon_tier > 0 or brave) and d < 105:
-        self.state = "sword_fight"
-        self.activity = f"currently fighting a {target.species}"
-        self.steer_toward(target.x, target.y, 1.45)
-        if d < 20 and self.attack_cooldown == 0:
-          dmg = 9.0 + self.melee_skill * 1.1 + self.weapon_tier * 8.5 + self.level * 2.5
-          target.hp -= dmg
-          self.melee_skill = min(30.0, self.melee_skill + 0.15)
-          anims.append(AttackAnim(target.x, target.y, ang, "slash", ttl=14, max_ttl=14, radius=22))
-          self.attack_cooldown = 42
-          if target.hp <= 0:
-            target.alive = False
-            self.memory.kills += 1
-            self.gain_xp(45.0)
-        self.move(1.08)
-        return
-
-      self.state = "flee"
-      self.activity = f"currently fleeing from a {target.species}"
-      self.steer_away(target.x, target.y, 1.9)
-      self.steer_toward(self.home.x, self.home.y, 1.1)
-      self.move(1.15)
+    if self._handle_combat(predators, buildings, arrows, anims, terrain, sfx):
+      self.sleeping = False
       return
 
-    self.safety = min(100.0, self.safety + 0.35)
+    if self._step_sleep_cycle(buildings, terrain, is_night):
+      return
 
-    # 2. Fetch arrows at blacksmith
-    smith = self._nearest_building(buildings, "blacksmith")
+    if self._step_fishing(fish_list, fishing_lines, economy, terrain, sfx):
+      return
+
+    if self.injury >= 35.0:
+      shelter = self.personal_shelter or self.home
+      self.state = "heal_injury"
+      self.short_term_goal = "recover from injury"
+      if dist(self, shelter) > shelter.radius + 10:
+        self.activity = "heading to shelter to patch up injuries"
+        self.steer_toward(shelter.x, shelter.y, 1.35)
+        self._move_human(0.9, terrain)
+      else:
+        self.activity = "patching up injuries"
+        self.injury = max(0.0, self.injury - 0.35)
+      return
+
+    self._craft_clothing_if_possible(sfx)
+
+    if self._run_active_goal(buildings, economy, terrain, sfx):
+      return
+
+    # Forest tribe members occasionally erect a basic shelter
+    if self.faction == "forest_tribe" and self.personal_shelter is None and random.random() < 0.03:
+      if self._ensure_basic_shelter(trees, buildings, sfx):
+        return
+
+    if self._gather_fiber_if_needed(fiber_patches, terrain):
+      return
+
+    smith = self._nearest_building(buildings, "blacksmith") if self.faction == "village" else None
     hall = self._nearest_building(buildings, "town_hall") or self.home
-    silo = self._nearest_building(buildings, "silo")
-    warehouse = self._nearest_building(buildings, "warehouse")
-    mill = self._nearest_building(buildings, "mill")
+    silo = self._nearest_building(buildings, "silo") if self.faction == "village" else None
+    warehouse = self._nearest_building(buildings, "warehouse") if self.faction == "village" else None
+    mill = self._nearest_building(buildings, "mill") if self.faction == "village" else None
+    tannery = self._nearest_building(buildings, "tanning_shop") if self.faction == "village" else None
 
     if self.combat_style == "bow" and self.arrows_left <= 2 and smith and economy.can_craft_arrows():
-      self.state = "fetch_arrows"
-      self.activity = "currently running to get arrows"
-      if dist(self, smith) > smith.radius + 14:
-        self.steer_toward(smith.x, smith.y, 1.55)
-        self.move(1.18)
-      else:
-        got = economy.craft_arrows(10)
-        self.arrows_left += got
-        smith.active_task = f"supplied arrows to {self.name.split()[0]}"
-        self.gain_xp(8.0)
+      self.short_term_goal = "restock arrows"
+      self._set_goal("fetch_arrows", duration=360, target=smith)
       return
 
-    # 3. Night shelter
-    if is_night or self.energy < 25:
-      self.state = "sleep"
-      self.activity = "currently sleeping"
-      shelter = tavern if (tavern and dist(self, tavern) < dist(self, self.home)) else self.home
-      if dist(self, shelter) > shelter.radius:
-        self.steer_toward(shelter.x, shelter.y, 1.4)
-        self.move(0.95)
-      else:
-        self.energy = min(100.0, self.energy + 0.25)
-      return
-
-    # 4. Thirst
-    if self.thirst < 45 and waters:
-      self.state = "drink"
-      self.activity = "currently drinking water"
+    if self.thirst < 38 and waters:
       w = min(waters, key=lambda item: dist(self, item))
+      self.state = "drink"
+      self.short_term_goal = "drink fresh water"
+      self.activity = "currently drinking water"
       if dist(self, w) > w.radius + 4:
         self.steer_toward(w.x, w.y, 1.4)
-        self.move(0.95)
+        self._move_human(0.95, terrain)
       else:
         self.thirst = min(100.0, self.thirst + 1.4)
       return
 
-    # 5. Hauling carried goods to stockpiles / mill
-    if self.carried_wheat >= 10:
-      if mill and economy.wheat >= 15:
-        self.state = "haul_mill"
-        self.activity = "currently hauling wheat to the mill"
-        if dist(self, mill) > mill.radius + 12:
-          self.steer_toward(mill.x, mill.y, 1.3)
-          self.move(0.95)
-        else:
-          mill.flour_stored += self.carried_wheat * 0.8
-          economy.flour += self.carried_wheat * 0.8
-          economy.food_stock += self.carried_wheat * 1.1
-          mill.active_task = f"milling {self.name.split()[0]}'s wheat"
-          self.carried_wheat = 0.0
-          self.gain_xp(10.0)
-        return
-      if silo:
-        self.state = "haul_silo"
-        self.activity = "currently hauling wheat to silo"
-        if dist(self, silo) > silo.radius + 12:
-          self.steer_toward(silo.x, silo.y, 1.3)
-          self.move(0.95)
-        else:
-          silo.wheat_stored += self.carried_wheat
-          economy.wheat += self.carried_wheat
-          silo.active_task = f"storing wheat from {self.name.split()[0]}"
-          self.carried_wheat = 0.0
-          self.gain_xp(8.0)
-        return
-
-    if (self.carried_wood > 0 or self.carried_ore > 0 or self.hide_inventory > 0) and warehouse:
-      self.state = "haul_warehouse"
-      self.activity = "currently stockpiling in warehouse"
-      if dist(self, warehouse) > warehouse.radius + 12:
-        self.steer_toward(warehouse.x, warehouse.y, 1.3)
-        self.move(0.95)
-      else:
-        warehouse.wood_stored += self.carried_wood
-        warehouse.ore_stored += self.carried_ore
-        warehouse.hides_stored += self.hide_inventory
-        economy.wood += self.carried_wood
-        economy.ore += self.carried_ore
-        economy.hides += self.hide_inventory
-        warehouse.active_task = f"stocked by {self.name.split()[0]}"
-        self.carried_wood = self.carried_ore = self.hide_inventory = 0.0
-        self.gain_xp(8.0)
+    if self.hide_inventory > 0 and tannery:
+      self.short_term_goal = "tan hides into leather"
+      self._set_goal("haul_tannery", duration=360, target=tannery)
+      return
+    if self.carried_wheat >= 10 and (mill or silo):
+      self.short_term_goal = "store/mill wheat"
+      self._set_goal("haul_wheat", duration=360, target=mill or silo)
+      return
+    if (self.carried_wood > 0 or self.carried_ore > 0) and warehouse:
+      self.short_term_goal = "stockpile wood & ore"
+      self._set_goal("haul_warehouse", duration=360, target=warehouse)
       return
 
-    # 6. Butcher corpses
-    open_corpses = [c for c in corpses if c.alive and dist(self, c) < self.sense_radius * 1.35]
-    if open_corpses and (self.hunger < 75 or self.job in ("hunter", "cook")):
+    if self.combat_style == "bow" and self.arrows_left < 8 and ground_arrows:
+      ga = min(ground_arrows, key=lambda item: dist(self, item))
+      if dist(self, ga) < 220:
+        self.state = "pick_arrow"
+        self.short_term_goal = "reclaim spent arrows"
+        self.activity = "reclaiming an arrow from the dirt"
+        if dist(self, ga) > 12:
+          self.steer_toward(ga.x, ga.y, 1.3)
+          self._move_human(1.0, terrain)
+        else:
+          self.arrows_left += 1
+          ground_arrows.remove(ga)
+        return
+
+    if ground_items:
+      gi = min(ground_items, key=lambda item: dist(self, item))
+      if dist(self, gi) < 160:
+        self.state = "pick_loot"
+        self.activity = f"picking up {gi.kind}"
+        if dist(self, gi) > 12:
+          self.steer_toward(gi.x, gi.y, 1.2)
+          self._move_human(0.95, terrain)
+        else:
+          if gi.kind == "sword":
+            self.weapon_tier = max(self.weapon_tier, 1)
+          elif gi.kind == "bow":
+            self.has_bow = True
+            self.arrows_left += 5
+          elif gi.kind == "pickaxe":
+            self.has_pickaxe = True
+          elif gi.kind == "fiber":
+            self.fiber_inventory += gi.value
+          elif gi.kind == "wool":
+            self.wool_inventory += gi.value
+          elif gi.kind == "hide":
+            self.hide_inventory += gi.value
+          elif gi.kind == "wood":
+            self.carried_wood += gi.value
+          elif gi.kind == "ore":
+            self.carried_ore += gi.value
+          ground_items.remove(gi)
+        return
+
+    open_corpses = [c for c in corpses if c.meat > 0 and c.alive and dist(self, c) < self.sense_radius * 1.35]
+    if open_corpses and (self.hunger < 72 or self.job in ("hunter", "cook")):
       corpse = min(open_corpses, key=lambda c: dist(self, c))
       self.state = "butcher"
-      self.activity = f"currently butchering a {corpse.kind}"
+      self.short_term_goal = "butcher & dress carcass"
+      self.activity = f"butchering a {corpse.kind}"
       if dist(self, corpse) > corpse.radius + 12:
         self.steer_toward(corpse.x, corpse.y, 1.3)
-        self.move(1.0)
+        self._move_human(1.0, terrain)
       else:
         cut = min(corpse.meat, 18.0)
         corpse.meat -= cut
@@ -325,139 +342,71 @@ class Human(Agent):
         self.hunger = min(100.0, self.hunger + cut * 0.9)
         self.hide_inventory += corpse.hides
         corpse.hides = 0.0
+        self.fulfillment = min(100.0, self.fulfillment + 8.0)
         self.memory.butchered += 1
         self.gain_xp(10.0)
       return
 
-    # 7. Hunger
-    if self.hunger < 55:
-      if economy.food_stock >= 10:
+    if self.hunger < 52:
+      if fruits:
+        fr = min(fruits, key=lambda item: dist(self, item))
+        if dist(self, fr) < self.sense_radius * 1.35:
+          self.state = "forage_fruit"
+          self.short_term_goal = "forage wild fruit"
+          self.activity = "picking wild fruit"
+          if dist(self, fr) > 12:
+            self.steer_toward(fr.x, fr.y, 1.3)
+            self._move_human(0.95, terrain)
+          else:
+            self.hunger = min(100.0, self.hunger + fr.nutrition)
+            fruits.remove(fr)
+          return
+      if self.faction == "village" and economy.food_stock >= 10:
         self.state = "eat_stock"
-        self.activity = "currently eating at town hall"
+        self.short_term_goal = "eat a warm meal"
+        self.activity = "eating at town hall"
         if dist(self, hall) > hall.radius + 8:
           self.steer_toward(hall.x, hall.y, 1.3)
-          self.move(0.95)
+          self._move_human(0.95, terrain)
         else:
           economy.food_stock -= 10
           self.hunger = min(100.0, self.hunger + 45)
+          self.comfort = min(100.0, self.comfort + 8.0)
       elif foods:
         self.state = "forage"
-        self.activity = "currently foraging for food"
+        self.activity = "foraging for food"
         f = min(foods, key=lambda item: dist(self, item))
         self.steer_toward(f.x, f.y, 1.3)
         if dist(self, f) < 12:
           self.hunger = min(100.0, self.hunger + f.amount)
           foods.remove(f)
-        self.move(0.95)
+        self._move_human(0.95, terrain)
       return
 
-    # 8. Build queued buildings
-    if economy.build_queue:
-      site = economy.build_queue[0]
-      label = site.kind.replace("_", " ")
-      self.state = f"build_{site.kind}"
-      self.activity = f"currently building {label}"
-      if dist(self, site) > site.radius + 12:
-        self.steer_toward(site.x, site.y, 1.15)
-        self.move(0.95)
-      else:
-        work = 0.45 + self.stats.intelligence * 0.02 + self.stats.strength * 0.015
-        site.progress = min(100.0, site.progress + work)
-        site.active_task = f"built by {self.name.split()[0]}"
-        self.gain_xp(0.35)
-        if site.completed:
-          site.active_task = "operational"
-          buildings.append(site)
-          economy.build_queue.pop(0)
-          self.gain_xp(25.0)
+    if self.faction == "village" and economy.build_queue:
+      self.short_term_goal = f"build {economy.build_queue[0].kind.replace('_', ' ')}"
+      self._set_goal("build", duration=480, target=economy.build_queue[0])
       return
 
-    # 9. Farmer routines: grow wheat & tend pens (cows, pigs, horses)
-    if self.job == "farmer":
-      if livestock and random.random() < 0.45:
-        animal = min(livestock, key=lambda a: dist(self, a))
-        self.state = "tend_pen"
-        self.activity = f"currently tending {animal.species}s in pen"
-        if dist(self, animal) > 18:
-          self.steer_toward(animal.x, animal.y, 1.1)
-          self.move(0.85)
-        else:
-          animal.hunger = min(100.0, animal.hunger + 0.6)
-          animal.energy = min(100.0, animal.energy + 0.4)
-          self.gain_xp(0.25)
-        return
-
-      if wheat_crops:
-        crop = min(wheat_crops, key=lambda c: dist(self, c))
-        if crop.harvestable:
-          self.state = "harvest_wheat"
-          self.activity = "currently harvesting wheat"
-          if dist(self, crop) > 14:
-            self.steer_toward(crop.x, crop.y, 1.1)
-            self.move(0.9)
-          else:
-            crop.growth = 0.0
-            self.carried_wheat += 12.0
-            self.gain_xp(5.0)
-          return
-        self.state = "grow_wheat"
-        self.activity = "currently growing wheat"
-        if dist(self, crop) > 14:
-          self.steer_toward(crop.x, crop.y, 1.0)
-          self.move(0.85)
-        else:
-          crop.growth = min(1.0, crop.growth + 0.025)
-        return
-
-    # 10. Fisherman
-    if self.job == "fisherman" and fish_list:
-      target_fish = min(fish_list, key=lambda f: dist(self, f))
-      self.state = "fishing"
-      self.activity = "currently fishing in pond"
-      if dist(self, target_fish) > 22:
-        self.steer_toward(target_fish.x, target_fish.y, 1.0)
-        self.move(0.85)
-      else:
-        economy.food_stock += target_fish.nutrition
-        fish_list.remove(target_fish)
-        self.gain_xp(6.0)
+    if self._run_job_routine(
+        livestock, wheat_crops, trees, big_rocks, resources,
+        fish_list, fishing_lines, economy, terrain, sfx,
+    ):
+      self.fulfillment = min(100.0, self.fulfillment + 0.08)
       return
 
-    # 11. Socialize with named humans
     others = [h for h in humans if h.id != self.id and dist(self, h) < self.sense_radius]
-    if others and self.social < 78:
+    if others and self.social < 74:
       friend = min(others, key=lambda h: dist(self, h))
-      first_name = friend.name.split()[0]
-      self.state = "social"
-      self.activity = f"currently talking to {first_name}"
-      if dist(self, friend) > 22:
-        self.steer_toward(friend.x, friend.y, 0.8)
-        self.move(0.75)
-      else:
-        self.social = min(100.0, self.social + 0.5)
-        if friend.id not in self.memory.allies:
-          self.memory.allies.append(friend.id)
+      self.short_term_goal = f"connect with {friend.name.split()[0]}"
+      self._set_goal("social", duration=240, target=friend)
       return
 
-    # 12. Gather wood/ore for stockpiles
-    if resources:
-      node = min(resources, key=lambda item: dist(self, item))
-      if dist(self, node) < self.sense_radius * 1.25:
-        self.state = f"gather_{node.kind}"
-        self.activity = f"currently gathering {node.kind}"
-        if dist(self, node) > 14:
-          self.steer_toward(node.x, node.y, 1.0)
-          self.move(0.85)
-        else:
-          take = min(node.amount, 10.0)
-          node.amount -= take
-          if node.kind == "wood":
-            self.carried_wood += take
-          else:
-            self.carried_ore += take
-        return
+    if self._try_mount_horse(humans, livestock, terrain):
+      return
 
     self.state = "patrol" if self.job == "guard" else "walk"
-    self.activity = "currently patrolling" if self.job == "guard" else "currently walking"
+    self.short_term_goal = "patrol perimeter" if self.job == "guard" else "explore territory"
+    self.activity = "patrolling" if self.job == "guard" else "walking"
     self.wander(0.25)
-    self.move(0.65)
+    self._move_human(0.65, terrain)

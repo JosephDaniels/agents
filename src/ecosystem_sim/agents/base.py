@@ -29,6 +29,16 @@ class Agent:
     self.state = "idle"
     self.activity = "currently walking"
 
+    # Discrete step-push cadence so movement reads as deliberate steps
+    self._step_cooldown: int = random.randint(0, 8)
+    self._step_vx: float = 0.0
+    self._step_vy: float = 0.0
+    self._step_frames_left: int = 0
+
+    self.goal_key: str | None = None
+    self.goal_ticks: int = 0
+    self.goal_target = None
+
     self.level = 1
     self.xp = 0.0
     self.xp_to_next = 100.0
@@ -62,21 +72,38 @@ class Agent:
     self.vx += math.cos(angle) * 0.35
     self.vy += math.sin(angle) * 0.35
 
-  def move(self, mult: float = 1.0) -> None:
+  def move(self, mult: float = 1.0, terrain=None) -> None:
     mag = math.hypot(self.vx, self.vy)
     if mag > 0:
       self.vx /= mag
       self.vy /= mag
-    step_speed = self.speed * mult * SIM_TIME_SCALE
-    self.x += self.vx * step_speed
-    self.y += self.vy * step_speed
 
-    if self.x < 14 or self.x > WIDTH - 14:
+    terrain_mult = terrain.speed_multiplier(self.x, self.y) if terrain else 1.0
+    energy_mult = 0.55 + 0.45 * (self.energy / 100.0)
+
+    if self._step_frames_left <= 0:
+      if self._step_cooldown > 0:
+        self._step_cooldown -= 1
+        return
+      # Push a discrete step forward, then pause briefly
+      stride_speed = self.speed * mult * SIM_TIME_SCALE * terrain_mult * energy_mult * 1.45
+      self._step_vx = self.vx * stride_speed
+      self._step_vy = self.vy * stride_speed
+      self._step_frames_left = 4
+      self._step_cooldown = 7 if self.energy < 35 else 4
+
+    self._step_frames_left -= 1
+    self.x += self._step_vx
+    self.y += self._step_vy
+
+    if self.x < 16 or self.x > WIDTH - 16:
       self.vx *= -1
-      self.x = clamp(self.x, 14, WIDTH - 14)
-    if self.y < 14 or self.y > HEIGHT - 14:
+      self._step_vx *= -1
+      self.x = clamp(self.x, 16, WIDTH - 16)
+    if self.y < 16 or self.y > HEIGHT - 16:
       self.vy *= -1
-      self.y = clamp(self.y, 14, HEIGHT - 14)
+      self._step_vy *= -1
+      self.y = clamp(self.y, 16, HEIGHT - 16)
 
   def decay_needs(
       self,
