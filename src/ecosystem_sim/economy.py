@@ -9,6 +9,8 @@ class VillageEconomy:
   ore: float = 70.0
   wheat: float = 55.0
   flour: float = 15.0
+  dough: float = 0.0
+  bread: float = 0.0
   hides: float = 8.0
   leather: float = 2.0
   food_stock: float = 70.0

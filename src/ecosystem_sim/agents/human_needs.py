@@ -71,17 +71,12 @@ class HumanNeedsMixin:
 
     if self.carried_wood < 10.0 and trees:
       tree = min(trees, key=lambda t: dist(self, t))
-      self.state = "chop_shelter_wood"
-      self.short_term_goal = "gather wood for shelter"
-      self.activity = "currently chopping wood for a basic shelter"
-      if dist(self, tree) > tree.radius + 10:
-        self.steer_toward(tree.x, tree.y, 1.0)
-        self._move_human(0.85, self._last_terrain)
-      else:
-        taken = min(tree.wood, 10.0)
-        tree.wood -= taken
-        self.carried_wood += taken
-        sfx.play("build")
+      self._set_goal(
+          "shelter_wood",
+          duration=1200,
+          target=tree,
+          short_goal="gather wood for shelter",
+      )
       return True
 
     kind = random.choice(SHELTER_KINDS)
@@ -131,7 +126,7 @@ class HumanNeedsMixin:
       terrain: TerrainMap,
       is_night: bool,
   ) -> bool:
-    wants_sleep = self.energy < 24.0 or (is_night and self.energy < 65.0)
+    wants_sleep = self.energy < 24.0 or is_night
 
     if self.sleeping:
       target, spot = self._find_indoor_sleep_target(buildings)
@@ -149,9 +144,11 @@ class HumanNeedsMixin:
       self.injury = max(0.0, self.injury - 0.28)
       self.comfort = min(100.0, self.comfort + 0.22)
       self.activity = (
-          f"sleeping indoors in {target.kind.replace('_', ' ')}"
+          f"sheltering & resting inside {target.kind.replace('_', ' ')}"
+          if is_night
+          else f"sleeping indoors in {target.kind.replace('_', ' ')}"
       )
-      if self.energy >= 92.0 and not (is_night and self.energy < 55.0):
+      if not is_night and self.energy >= 92.0:
         self.sleeping = False
         self.sleep_spot = "none"
       return True
@@ -254,14 +251,10 @@ class HumanNeedsMixin:
     patch = min(fiber_patches, key=lambda p: dist(self, p))
     if dist(self, patch) > self.sense_radius * 1.1:
       return False
-    self.state = "gather_fiber"
-    self.short_term_goal = "collect plant fibers for clothing"
-    self.activity = "gathering plant fibers"
-    if dist(self, patch) > 12:
-      self.steer_toward(patch.x, patch.y, 1.0)
-      self._move_human(0.85, terrain)
-    else:
-      take = min(patch.fiber, 6.0)
-      patch.fiber -= take
-      self.fiber_inventory += take
+    self._set_goal(
+        "gather_fiber",
+        duration=300,
+        target=patch,
+        short_goal="collect plant fibers for clothing",
+    )
     return True

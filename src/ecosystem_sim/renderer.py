@@ -56,9 +56,12 @@ class PygameRenderer:
 
     self.selected_human_id: int | None = None
     self.selected_building = None
+    self.selected_animal = None
+    self.selected_animal_kind: str | None = None
     self.selected_object = None
     self.selected_object_kind: str | None = None
     self.show_inspector: bool = True
+    self.show_tech_tree: bool = False
 
   @property
   def view_w(self) -> int:
@@ -118,8 +121,35 @@ class PygameRenderer:
   def clear_selection(self) -> None:
     self.selected_human_id = None
     self.selected_building = None
+    self.selected_animal = None
+    self.selected_animal_kind = None
     self.selected_object = None
     self.selected_object_kind = None
+
+  def select_animal_at(self, sim, sx: float, sy: float) -> bool:
+    pools = [
+        ("predator", sim.predators),
+        ("livestock", sim.livestock),
+        ("prey", sim.prey),
+    ]
+    candidates = []
+    for kind, items in pools:
+      for a in items:
+        if not getattr(a, "alive", True):
+          continue
+        ax, ay = self.world_to_screen(a.x, a.y)
+        hit_r = max(16.0, a.radius * self.zoom + 9.0)
+        d2 = (ax - sx) ** 2 + (ay - sy) ** 2
+        if d2 <= hit_r**2:
+          candidates.append((d2, kind, a))
+    if not candidates:
+      return False
+    _, kind, nearest = min(candidates, key=lambda item: item[0])
+    self.clear_selection()
+    self.selected_animal = nearest
+    self.selected_animal_kind = kind
+    self.show_inspector = True
+    return True
 
   def select_human_at(self, sim, sx: float, sy: float) -> bool:
     candidates = []
@@ -162,24 +192,29 @@ class PygameRenderer:
         ("small_rock", getattr(sim, "small_rocks", [])),
         ("big_rock", getattr(sim, "big_rocks", [])),
         ("tree", getattr(sim, "trees", [])),
+        ("wheat_crop", getattr(sim, "wheat_crops", [])),
+        ("resource", getattr(sim, "resources", [])),
         ("ground_item", sim.ground_items),
         ("ground_arrow", sim.ground_arrows),
         ("fiber_patch", getattr(sim, "fiber_patches", [])),
         ("fruit", getattr(sim, "fruits", [])),
         ("food", sim.foods),
+        ("fish", getattr(sim, "fish", [])),
+        ("water", getattr(sim, "waters", [])),
     ]
     candidates = []
     for kind, items in pools:
       for obj in items:
         ox, oy = self.world_to_screen(obj.x, obj.y)
         r = getattr(obj, "radius", 6)
-        hit_r = max(14.0, r * self.zoom + 7.0)
+        hit_r = max(14.0, r * self.zoom + (0.0 if kind == "water" else 7.0))
         d2 = (ox - sx) ** 2 + (oy - sy) ** 2
         if d2 <= hit_r**2:
-          candidates.append((d2, kind, obj))
+          # Prefer smaller clickable targets (e.g. fish over pond)
+          candidates.append((1 if kind == "water" else 0, d2, kind, obj))
     if not candidates:
       return False
-    _, kind, nearest = min(candidates, key=lambda item: item[0])
+    _, _, kind, nearest = min(candidates, key=lambda item: (item[0], item[1]))
     self.clear_selection()
     self.selected_object = nearest
     self.selected_object_kind = kind
@@ -191,11 +226,30 @@ class PygameRenderer:
       return None
     return next((h for h in sim.humans if h.id == self.selected_human_id), None)
 
+  def get_selected_character(self, sim):
+    h = self.get_selected_human(sim)
+    if h is not None:
+      return h
+    if self.selected_animal is not None and getattr(self.selected_animal, "alive", True):
+      return self.selected_animal
+    return None
+
+  def follow_selected(self, sim) -> None:
+    if self.panning:
+      return
+    target = self.get_selected_character(sim)
+    if target is None:
+      return
+    lerp = 0.22
+    self.cam_x = max(0.0, min(float(WIDTH), self.cam_x + (target.x - self.cam_x) * lerp))
+    self.cam_y = max(0.0, min(float(HEIGHT), self.cam_y + (target.y - self.cam_y) * lerp))
+
   def _draw_terrain_and_roads(self, sim, is_night: bool) -> None:
     tmap = sim.terrain
     ts = tmap.tile_size
     paved = getattr(tmap, "paved", None)
     vw, vh = self.view_w, self.view_h
+    wear_overlay = pygame.Surface((vw, vh), pygame.SRCALPHA)
     for r in range(tmap.rows):
       wy = r * ts
       _, sy = self.world_to_screen(0, wy)
@@ -222,13 +276,33 @@ class PygameRenderer:
           pygame.draw.rect(self.screen, (110, 106, 98), (sx, sy, sw, sh), 1)
         else:
           wear = tmap.road_wear[r][c]
-          if wear > 0.12:
+          if wear > 0.08:
+            # Soft rounded worn-earth patch instead of a hard grid square
+            cx_s = sx + sw // 2
+            cy_s = sy + sh // 2
+            pr = max(4, int(ts * (0.45 + 0.40 * wear) * self.zoom))
+            alpha = min(155, int(wear * 165))
             rcol = (
-                int(col[0] * (1 - wear) + ROAD_COLOR[0] * wear),
-                int(col[1] * (1 - wear) + ROAD_COLOR[1] * wear),
-                int(col[2] * (1 - wear) + ROAD_COLOR[2] * wear),
+                (ROAD_COLOR[0] - 28, ROAD_COLOR[1] - 28, ROAD_COLOR[2] - 22, alpha)
+                if is_night
+                else (ROAD_COLOR[0], ROAD_COLOR[1], ROAD_COLOR[2], alpha)
             )
-            pygame.draw.rect(self.screen, rcol, (sx, sy, sw, sh))
+            pygame.draw.circle(wear_overlay, rcol, (cx_s, cy_s), pr)
+
+    # Fresh angled footprints that fade over time
+    for fp in getattr(tmap, "footprints", []):
+      fx, fy, fang, falpha = fp
+      sx, sy = self.world_to_screen(fx, fy)
+      if sx < -8 or sx > vw + 8 or sy < -8 or sy > vh + 8:
+        continue
+      a = max(0, min(145, int(falpha * 130)))
+      dot_col = (28, 22, 16, a) if is_night else (58, 44, 30, a)
+      step_len = max(2, int(3.2 * self.zoom))
+      x2 = sx + int(math.cos(fang) * step_len)
+      y2 = sy + int(math.sin(fang) * step_len)
+      pygame.draw.line(wear_overlay, dot_col, (sx, sy), (x2, y2), max(1, int(2.2 * self.zoom)))
+
+    self.screen.blit(wear_overlay, (0, 0))
 
   def _draw_campfire_wards(self, sim) -> None:
     overlay = pygame.Surface((self.view_w, self.view_h), pygame.SRCALPHA)
@@ -270,6 +344,52 @@ class PygameRenderer:
 
     self.screen.blit(overlay, (0, 0))
 
+  def _draw_tree(self, t, is_night: bool) -> None:
+    sx, sy = self.world_to_screen(t.x, t.y)
+    if sx < -40 or sx > self.view_w + 40 or sy < -40 or sy > self.view_h + 40:
+      return
+    full_ratio = max(0.0, min(1.0, t.wood / 45.0))
+    scale = 0.55 + 0.45 * full_ratio
+    canopy_r = max(5, int(t.radius * 1.55 * scale * self.zoom))
+    trunk_w = max(2, int(t.radius * 0.52 * self.zoom))
+    trunk_h = max(3, int(t.radius * 0.9 * self.zoom))
+
+    # Ground shadow
+    shadow_w = max(6, int(canopy_r * 1.9))
+    shadow_h = max(3, int(canopy_r * 0.85))
+    pygame.draw.ellipse(
+        self.screen,
+        (14, 24, 16) if is_night else (24, 42, 26),
+        (sx - shadow_w // 2 + 2, sy + max(1, trunk_h // 2) - shadow_h // 2, shadow_w, shadow_h),
+    )
+
+    # Trunk
+    trunk_col = (68, 44, 24) if is_night else (104, 68, 36)
+    pygame.draw.rect(
+        self.screen,
+        trunk_col,
+        (sx - trunk_w // 2, sy - trunk_h // 4, trunk_w, trunk_h),
+    )
+
+    # Layered leafy canopy
+    cy = sy - max(2, int(canopy_r * 0.55))
+    outer_col = (18, 48, 22) if is_night else (24, 72, 30)
+    mid_col = (34, 86, 40) if is_night else TREE_COLOR
+    hi_col = (56, 118, 56) if is_night else (96, 174, 82)
+    pygame.draw.circle(self.screen, outer_col, (sx, cy), canopy_r)
+    pygame.draw.circle(
+        self.screen,
+        mid_col,
+        (sx, cy - max(1, canopy_r // 8)),
+        max(3, int(canopy_r * 0.78)),
+    )
+    pygame.draw.circle(
+        self.screen,
+        hi_col,
+        (sx - max(1, canopy_r // 4), cy - max(1, canopy_r // 3)),
+        max(2, int(canopy_r * 0.36)),
+    )
+
   def _draw_building(self, b, is_night: bool, is_selected: bool) -> None:
     palette = {
         "town_hall": (150, 105, 65),
@@ -279,7 +399,15 @@ class PygameRenderer:
         "silo": (215, 185, 85),
         "warehouse": (110, 125, 150),
         "mill": (185, 155, 110),
+        "bakery": (205, 130, 75),
         "tanning_shop": (145, 92, 62),
+        "pottery": (190, 118, 86),
+        "market_stall": (205, 165, 82),
+        "well": (92, 132, 178),
+        "masonry": (132, 136, 144),
+        "brewery": (168, 108, 52),
+        "town_bell": (232, 200, 72),
+        "trough": (138, 102, 64),
         "pen": (115, 85, 50),
         "house": (130, 90, 55),
         "church": (210, 215, 235),
@@ -309,7 +437,14 @@ class PygameRenderer:
       pygame.draw.circle(
           self.screen, (255, 220, 90), (sx, sy), max(3, sr // 2)
       )
-    elif is_night and b.kind in ("house", "town_hall", "tavern"):
+    elif b.kind == "well":
+      pygame.draw.circle(self.screen, (52, 138, 224), (sx, sy), max(3, int(sr * 0.62)))
+      pygame.draw.circle(self.screen, (148, 152, 160), (sx, sy), sr, 2)
+    elif b.kind == "market_stall":
+      rw, rh = max(8, int(sr * 1.4)), max(5, int(sr * 0.65))
+      pygame.draw.rect(self.screen, (215, 78, 62), (sx - rw // 2, sy - rh, rw, rh // 2 + 2))
+      pygame.draw.rect(self.screen, (152, 108, 62), (sx - rw // 2 + 2, sy, rw - 4, max(3, rh // 2)))
+    elif is_night and b.kind in ("house", "town_hall", "tavern", "bakery"):
       pygame.draw.circle(
           self.screen, (255, 225, 120), (sx, sy), max(2, sr // 3)
       )
@@ -369,17 +504,38 @@ class PygameRenderer:
     )
     clothing = getattr(h, "clothing_type", "none")
 
-    panel = pygame.Surface((410, 385), pygame.SRCALPHA)
+    panel = pygame.Surface((425, 505), pygame.SRCALPHA)
     panel.fill((15, 20, 28, 232))
     pygame.draw.rect(
         panel, (120, 185, 235), panel.get_rect(), width=1, border_radius=6
     )
 
     s = h.stats
+    gait_label = getattr(h, "gait", "walk").replace("_", " ").upper()
+    stride_len = getattr(h, "stride_length", 0.0)
+    sex_tag = getattr(h, "sex", "?").upper()
+    preg_tag = " | PREGNANT" if getattr(h, "pregnant", False) else ""
+    primary_job = h.job.replace("_", " ").title()
+    secondary_raw = getattr(h, "side_hustle", None)
+    secondary_job = secondary_raw.replace("_", " ").title() if secondary_raw else "None"
+    inj_list = ", ".join(getattr(h, "injuries", [])[-3:]) or "none"
+    combat_log = getattr(h, "last_combat_log", "none")
+    gear_line = (
+        f"Gear: {getattr(h, 'melee_weapon', 'none').title()} | "
+        f"Shield:{'Y' if getattr(h, 'has_shield', False) else 'N'} | "
+        f"Armor:{getattr(h, 'armor_type', 'none').title()}"
+    )
     lines = [
-        f"[{idx}/{len(alive_humans)}  [ / ]]  {h.name} (#{h.id})  Lv.{h.level}  [{faction}]",
-        f"Job: {h.job.upper()}  |  {sleep_info}  |  Clothes: {clothing}",
+        f"[{idx}/{len(alive_humans)}  [ / ]]  {h.name} (#{h.id}) Lv.{h.level} [{sex_tag}{preg_tag}]",
+        f"Primary: {primary_job} | Secondary: {secondary_job} | {getattr(h, 'wealth', 0):.0f}g",
         f"Doing: {h.activity}",
+        f"Gait: {gait_label}  |  Stride: {stride_len:.2f}  |  Smith:Lv.{getattr(h, 'smithing_level', 0)}",
+        gear_line,
+        f"Injuries: {inj_list}{' [BLEEDING]' if getattr(h, 'bleeding', False) else ''} | Disp: {getattr(h, 'disposition', 0):+.0f}",
+        f"Last Combat: {combat_log}",
+        "Keys: WASD Move | Q:Swing E:Arrow X:CraftArrow",
+        f"Pots:{getattr(h, 'water_pots', 0)} ({getattr(h, 'water_in_pots', 0):.0f}%) Jugs:{getattr(h, 'water_jugs', 0)} Baskets:{getattr(h, 'baskets', 0)} | Twigs:{getattr(h, 'twigs', 0)} Flint:{getattr(h, 'flint', 0)}",
+        f"Inv: Fish:{getattr(h, 'fish_inventory', 0)} Fillets:{getattr(h, 'fillets', 0)} Beer:{getattr(h, 'beer', 0)} Alc:{getattr(h, 'alcohol', 0)} Arrows:{h.arrows_left}",
         f"Short Goal: {getattr(h, 'short_term_goal', 'none')}",
         f"Long Goal:  {getattr(h, 'long_term_goal', 'none')}",
         f"Traits: {', '.join(h.traits)} | Mount:{'YES' if h.mounted_horse else 'NO'}",
@@ -387,8 +543,9 @@ class PygameRenderer:
         f"Comfort:{getattr(h, 'comfort', 0):3.0f}  Warm:{getattr(h, 'warmth', 0):3.0f}  Fulfill:{getattr(h, 'fulfillment', 0):3.0f}",
         f"STR {s.strength:2d} DEX {s.dexterity:2d} CON {s.constitution:2d} INT {s.intelligence:2d}",
         f"Bow:{h.has_bow} ({h.arrows_left} arrows)  Wpn:T{h.weapon_tier}  Pick:{h.has_pickaxe}",
+        f"Wheat:{getattr(h, 'carried_wheat', 0):.0f}  Flour:{getattr(h, 'carried_flour', 0):.0f}  Dough:{getattr(h, 'carried_dough', 0):.0f}",
         f"Fiber:{getattr(h, 'fiber_inventory', 0):.0f}  Wool:{getattr(h, 'wool_inventory', 0):.0f}  Wood:{h.carried_wood:.0f}  Ore:{h.carried_ore:.0f}",
-        f"Social: {h.relationship_summary(sim.humans)}",
+        f"Relations: {h.relationship_summary(sim.humans)}",
         f"Kills:{h.memory.kills}  Butchered:{h.memory.butchered}  Allies:{len(h.memory.allies)}",
     ]
     y = 10
@@ -401,7 +558,7 @@ class PygameRenderer:
     self.screen.blit(panel, (self.view_w - 424, 40))
 
   def _draw_building_inspector(self, b) -> None:
-    panel = pygame.Surface((335, 210), pygame.SRCALPHA)
+    panel = pygame.Surface((335, 232), pygame.SRCALPHA)
     panel.fill((15, 20, 28, 228))
     pygame.draw.rect(
         panel, (120, 220, 190), panel.get_rect(), width=1, border_radius=6
@@ -411,6 +568,7 @@ class PygameRenderer:
         f"Status: {'COMPLETED' if b.completed else f'{b.progress:.1f}%'}",
         f"Task: {b.active_task}  |  Occupants: {b.occupants}",
         f"Wheat: {b.wheat_stored:.0f}  Flour: {b.flour_stored:.0f}",
+        f"Dough: {getattr(b, 'dough_stored', 0):.0f}  Bread: {getattr(b, 'bread_stored', 0):.0f}",
         f"Wood: {b.wood_stored:.0f}  Ore: {b.ore_stored:.0f}",
         f"Hides: {b.hides_stored:.1f}  Leather: {b.leather_stored:.1f}",
     ]
@@ -423,6 +581,45 @@ class PygameRenderer:
       y += 26 if i == 0 else 24
     self.screen.blit(panel, (self.view_w - 349, 40))
 
+  def _draw_animal_inspector(self, a, kind: str) -> None:
+    species = getattr(a, "species", kind).upper()
+    is_alpha = getattr(a, "is_alpha", False)
+    title = f"ALPHA {species}" if is_alpha else f"{kind.upper()}: {species}"
+    panel = pygame.Surface((375, 290), pygame.SRCALPHA)
+    panel.fill((15, 20, 28, 232))
+    border = (255, 215, 70) if is_alpha else (235, 130, 110)
+    pygame.draw.rect(panel, border, panel.get_rect(), width=1, border_radius=6)
+    role_line = (
+        "Role: ALPHA WOLF (pack leader)"
+        if (species == "WOLF" and is_alpha)
+        else ("Role: Wolf pack member" if species == "WOLF" else f"Category: {kind}")
+    )
+    gait_label = getattr(a, "gait", "walk").replace("_", " ").upper()
+    stride_len = getattr(a, "stride_length", 0.0)
+    inj_list = ", ".join(getattr(a, "injuries", [])[-3:]) or "none"
+    combat_log = getattr(a, "last_combat_log", "none")
+    lines = [
+        f"{title}  Lv.{a.level}",
+        role_line,
+        f"Doing: {a.activity}",
+        f"Gait: {gait_label}  |  Stride: {stride_len:.2f}  |  Follow: ON",
+        f"State: {a.state}  |  Pos: ({a.x:.0f}, {a.y:.0f})",
+        f"E:{a.energy:3.0f}  H:{a.hunger:3.0f}  T:{a.thirst:3.0f}  S:{a.safety:3.0f}",
+        f"Injuries: {inj_list}",
+        f"Last Combat: {combat_log}",
+        "Control: WASD/Arrows Move | Shift:Sprint Alt:Slow",
+    ]
+    if hasattr(a, "hp"):
+      lines.append(f"HP: {a.hp:.0f} / {getattr(a, 'max_hp', a.hp):.0f}")
+    y = 12
+    for i, line in enumerate(lines):
+      surf = (self.font if i == 0 else self.small_font).render(
+          line, True, (255, 232, 145) if (i == 0 and is_alpha) else (240, 245, 250)
+      )
+      panel.blit(surf, (12, y))
+      y += 26 if i == 0 else 24
+    self.screen.blit(panel, (self.view_w - 369, 40))
+
   def _draw_object_inspector(self, obj, kind: str) -> None:
     panel = pygame.Surface((340, 165), pygame.SRCALPHA)
     panel.fill((15, 20, 28, 230))
@@ -433,6 +630,7 @@ class PygameRenderer:
     lines.append(f"Pos: ({obj.x:.0f}, {obj.y:.0f})")
     if kind == "corpse":
       lines.append(f"Species: {obj.kind}")
+      lines.append(f"Cause: {getattr(obj, 'cause', 'unknown')}")
       lines.append(f"Meat: {obj.meat:.1f}  |  Hides: {obj.hides:.1f}")
       lines.append(f"Decay: {obj.decay:.1f}%")
     elif kind == "small_rock":
@@ -451,6 +649,14 @@ class PygameRenderer:
       lines.append(f"Nutrition: {obj.nutrition:.1f}")
     elif kind == "food":
       lines.append(f"Forage amount: {obj.amount:.1f}")
+    elif kind == "wheat_crop":
+      lines.append(f"Growth: {obj.growth * 100:.0f}%  |  Harvestable: {obj.harvestable}")
+    elif kind == "resource":
+      lines.append(f"Type: {obj.kind}  |  Remaining: {obj.amount:.1f}")
+    elif kind == "water":
+      lines.append(f"Pond radius: {obj.radius:.0f}")
+    elif kind == "fish":
+      lines.append(f"Pond #{obj.pond_index + 1}  |  Nutrition: {obj.nutrition:.1f}")
 
     y = 12
     for i, line in enumerate(lines):
@@ -489,10 +695,7 @@ class PygameRenderer:
           self.screen, FIBER_COLOR, (sx, sy), self._scaled_r(fp.radius)
       )
     for t in getattr(sim, "trees", []):
-      sx, sy = self.world_to_screen(t.x, t.y)
-      pygame.draw.circle(
-          self.screen, TREE_COLOR, (sx, sy), self._scaled_r(t.radius)
-      )
+      self._draw_tree(t, is_night)
     for r in getattr(sim, "big_rocks", []):
       sx, sy = self.world_to_screen(r.x, r.y)
       pygame.draw.circle(
@@ -551,6 +754,11 @@ class PygameRenderer:
     if self.selected_object is not None:
       ox, oy = self.world_to_screen(self.selected_object.x, self.selected_object.y)
       orad = self._scaled_r(getattr(self.selected_object, "radius", 6))
+      if self.selected_object_kind == "tree":
+        ratio = max(0.0, min(1.0, self.selected_object.wood / 45.0))
+        canopy_r = max(5, int(self.selected_object.radius * 1.55 * (0.55 + 0.45 * ratio) * self.zoom))
+        oy -= max(2, int(canopy_r * 0.55))
+        orad = canopy_r
       pygame.draw.circle(self.screen, (245, 200, 110), (ox, oy), orad + 5, 2)
 
     for b in sim.buildings:
@@ -585,18 +793,30 @@ class PygameRenderer:
     pred_colors = {"wolf": WOLF_COLOR, "lion": LION_COLOR, "bear": BEAR_COLOR}
     for p in sim.predators:
       sx, sy = self.world_to_screen(p.x, p.y)
-      sr = self._scaled_r(p.radius)
+      is_alpha = getattr(p, "is_alpha", False)
+      sr = self._scaled_r(p.radius) + (2 if is_alpha else 0)
       pygame.draw.circle(
           self.screen, pred_colors.get(p.species, WOLF_COLOR), (sx, sy), sr
       )
-      lvl = self.small_font.render(f"L{p.level}", True, (255, 215, 215))
-      self.screen.blit(lvl, (sx + sr + 2, sy - sr))
+      if is_alpha:
+        pygame.draw.circle(self.screen, (255, 215, 70), (sx, sy), sr + 2, 2)
+        lvl = self.small_font.render(f"ALPHA L{p.level}", True, (255, 225, 95))
+      else:
+        lvl = self.small_font.render(f"L{p.level}", True, (255, 215, 215))
+      self.screen.blit(lvl, (sx + sr + 3, sy - sr))
+
+    if self.selected_animal is not None and getattr(self.selected_animal, "alive", True):
+      ax, ay = self.world_to_screen(self.selected_animal.x, self.selected_animal.y)
+      ar = self._scaled_r(self.selected_animal.radius)
+      pygame.draw.circle(self.screen, (80, 235, 255), (ax, ay), ar + 6, 2)
 
     selected_human = self.get_selected_human(sim)
     if selected_human is not None:
       self._draw_relationship_lines(selected_human, sim)
 
     for h in sim.humans:
+      if getattr(h, "inside_house", False):
+        continue
       sx, sy = self.world_to_screen(h.x, h.y)
       sr = self._scaled_r(h.radius)
       color = (
@@ -605,6 +825,11 @@ class PygameRenderer:
           else (HUMAN_TOOL_COLOR if h.has_tool else HUMAN_COLOR)
       )
       pygame.draw.circle(self.screen, color, (sx, sy), sr)
+      if getattr(h, "water_pots", 0) > 0:
+        px, py = sx - sr - 3, sy + 2
+        pygame.draw.circle(self.screen, (196, 114, 72), (px, py), max(2, sr // 2))
+        if getattr(h, "water_in_pots", 0.0) > 10:
+          pygame.draw.circle(self.screen, (72, 165, 240), (px, py - 1), max(1, sr // 4))
       if h.injury > 5:
         pygame.draw.circle(self.screen, (235, 70, 70), (sx, sy), sr + 2, 1)
       if getattr(h, "sleeping", False):
@@ -626,18 +851,40 @@ class PygameRenderer:
 
     mode_tag = "TREE-BRUSH[T]" if self.tree_brush_mode else "INSPECT"
     mute_tag = "MUTED" if sim.sfx.muted else "SFX"
+    speed_tag = f"{getattr(sim, 'time_speed', 1)}x"
+    day_num = getattr(sim, "day", 1)
     hud = (
-        f"{'NIGHT' if is_night else 'DAY'} | {mode_tag} | {mute_tag} | "
+        f"DAY {day_num} ({'NIGHT' if is_night else 'DAY'}) | {speed_tag} [Tab/+/-] | {mode_tag} | {mute_tag} | "
         f"H:{len(sim.humans)} Prey:{len(sim.prey)} Live:{len(sim.livestock)} Pred:{len(sim.predators)} | "
-        f"[Esc:Quit [/]:CycleHuman 1-6:Test T:TreeBrush G:Spawn R:Reset]"
+        f"[Esc:Quit [/]:Cycle 1-6:Test T:Tree R:Reset]"
     )
     self.screen.blit(self.font.render(hud, True, (240, 240, 240)), (12, 10))
+
+    if self.show_tech_tree:
+      tree = getattr(sim, "tech_tree", ())
+      unlocked = getattr(sim, "tech_unlocked", set())
+      panel = pygame.Surface((380, 32 + len(tree) * 26), pygame.SRCALPHA)
+      panel.fill((15, 20, 28, 232))
+      pygame.draw.rect(panel, (185, 210, 120), panel.get_rect(), width=1, border_radius=6)
+      hdr = self.font.render(f"TECH TREE [Y]  (Day {getattr(sim, 'day', 1)})", True, (240, 240, 180))
+      panel.blit(hdr, (12, 8))
+      yy = 34
+      for name, req_day, desc in tree:
+        done = name in unlocked
+        mark = "[DONE]" if done else f"[D{req_day}]"
+        col = (120, 235, 145) if done else (185, 195, 205)
+        txt = self.small_font.render(f"{mark} {name.replace('_', ' ').title()}: {desc}", True, col)
+        panel.blit(txt, (12, yy))
+        yy += 24
+      self.screen.blit(panel, (12, 40))
 
     if self.show_inspector:
       if selected_human is not None:
         self._draw_human_inspector(selected_human, sim)
       elif self.selected_building is not None:
         self._draw_building_inspector(self.selected_building)
+      elif self.selected_animal is not None and self.selected_animal_kind:
+        self._draw_animal_inspector(self.selected_animal, self.selected_animal_kind)
       elif self.selected_object is not None and self.selected_object_kind:
         self._draw_object_inspector(self.selected_object, self.selected_object_kind)
 

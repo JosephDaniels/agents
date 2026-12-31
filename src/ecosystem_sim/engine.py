@@ -3,7 +3,7 @@ import random
 from .agents import Human, Livestock, Predator, Prey, dist
 from .audio import SoundFX
 from .buildings import Building
-from .config import DAY_LENGTH, HEIGHT, NIGHT_PHASE_START, WIDTH, SimParams
+from .config import ANIMAL_GESTATION_DAYS, DAY_LENGTH, GESTATION_DAYS, HEIGHT, NIGHT_PHASE_START, WIDTH, SimParams
 from .economy import VillageEconomy
 from .fx import AttackAnim
 from .terrain import TerrainMap
@@ -35,6 +35,7 @@ class SimulationEngine:
   def _reset_world(self) -> None:
     self.tick = 0
     self.paused = False
+    self.time_speed = 1
     self.terrain = TerrainMap()
     self.terrain.paved = [
         [False for _ in range(self.terrain.cols)]
@@ -53,12 +54,34 @@ class SimulationEngine:
     self.anims: list[AttackAnim] = []
     self.corpses: list[Corpse] = []
     self._collapsed: set[str] = set()
+    self.event_log: list[str] = []
+    self.tech_unlocked: set[str] = {"stone_tools"}
+    self.tech_tree: tuple[tuple[str, int, str], ...] = (
+        ("stone_tools", 1, "Stone axes & clubs"),
+        ("pottery", 2, "Clay pots & water jugs"),
+        ("animal_husbandry", 4, "Pens & livestock troughs"),
+        ("masonry", 7, "Stone roads & masonry"),
+        ("metallurgy", 10, "Blacksmith, bronze/iron/steel"),
+        ("brewing", 14, "Brewery & trade goods"),
+    )
 
     cx, cy = WIDTH * 0.5, HEIGHT * 0.52
     self.waters = [
-        WaterSource(cx - 520, cy + 210, 82),
-        WaterSource(cx + 560, cy - 260, 88),
-        WaterSource(cx + 420, cy + 340, 74),
+        # Central river running near the village
+        WaterSource(cx - 260, cy + 20, 56),
+        WaterSource(cx - 180, cy + 120, 52),
+        WaterSource(cx - 90, cy + 200, 54),
+        WaterSource(cx + 20, cy + 250, 58),
+        WaterSource(cx + 140, cy + 230, 52),
+        # Ponds & lakes around the map
+        WaterSource(cx - 520, cy + 210, 96),
+        WaterSource(cx + 560, cy - 260, 112),
+        WaterSource(cx + 420, cy + 340, 88),
+        WaterSource(cx - 720, cy - 310, 98),
+        WaterSource(cx - 140, cy - 420, 78),
+        WaterSource(cx + 820, cy + 40, 84),
+        WaterSource(cx + 120, cy + 490, 76),
+        WaterSource(cx - 380, cy - 180, 66),
     ]
     self.fish: list[Fish] = []
     for idx, w in enumerate(self.waters):
@@ -100,68 +123,8 @@ class SimulationEngine:
 
     self.buildings = [
         Building(
-            "town_hall", cx, cy, radius=28, progress=100.0, active_task="stockpile hub"
-        ),
-        Building(
             "campfire", cx, cy + 56, radius=15, progress=100.0, active_task="warmth aura"
         ),
-        tribe_camp,
-        Building(
-            "blacksmith", cx - 88, cy + 12, radius=22, progress=100.0, active_task="forging"
-        ),
-        Building(
-            "guard_tower", cx + 88, cy + 12, radius=21, progress=100.0, active_task="watch"
-        ),
-        Building(
-            "silo",
-            cx - 155,
-            cy - 60,
-            radius=23,
-            progress=100.0,
-            wheat_stored=45.0,
-            active_task="wheat storage",
-        ),
-        Building(
-            "warehouse",
-            cx + 155,
-            cy - 60,
-            radius=25,
-            progress=100.0,
-            wood_stored=80.0,
-            ore_stored=50.0,
-            active_task="goods storage",
-        ),
-        Building(
-            "mill",
-            cx,
-            cy - 118,
-            radius=24,
-            progress=100.0,
-            flour_stored=15.0,
-            active_task="grinding grain",
-        ),
-        Building(
-            "tanning_shop",
-            cx + 195,
-            cy + 65,
-            radius=22,
-            progress=100.0,
-            hides_stored=8.0,
-            active_task="tanning hides",
-        ),
-        Building(
-            "house", cx - 55, cy - 64, radius=22, progress=100.0, active_task="shelter"
-        ),
-        Building(
-            "house", cx + 55, cy - 64, radius=22, progress=100.0, active_task="shelter"
-        ),
-        Building(
-            "house", cx - 165, cy + 45, radius=22, progress=100.0, active_task="shelter"
-        ),
-        pen_cows,
-        pen_pigs,
-        pen_horses,
-        pen_sheep,
     ]
 
     self.wheat_crops = [
@@ -188,26 +151,40 @@ class SimulationEngine:
     ]
 
     houses = [b for b in self.buildings if b.kind == "house"]
-    village_humans = [
-        Human(
-            h.x + random.uniform(-24, 24),
-            h.y + random.uniform(-24, 24),
-            h,
-            faction="village",
-        )
-        for h in houses
-        for _ in range(self.params.humans_per_house)
+    self.humans = []
+    dedicated_jobs = [
+        "merchant", "merchant", "mason", "mason",
+        "brewmaster", "brewmaster", "miner", "miner",
+        "farmer", "farmer", "butcher", "fisherman",
+        "cook", "lumberjack", "carpenter", "guard", "guard",
     ]
-    forest_humans = [
-        Human(
-            tribe_fire_x + random.uniform(-55, 55),
-            tribe_fire_y + random.uniform(-55, 55),
-            tribe_camp,
-            faction="forest_tribe",
-        )
-        for _ in range(5)
-    ]
-    self.humans = village_humans + forest_humans
+    for i in range(20):
+      home_b = houses[i % len(houses)] if houses else self.buildings[0]
+      h = Human(
+          home_b.x + random.uniform(-34, 34),
+          home_b.y + random.uniform(-34, 34),
+          home_b,
+          faction="village",
+      )
+      h.sex = "male" if i % 2 == 0 else "female"
+      if i < len(dedicated_jobs):
+        h.job = dedicated_jobs[i]
+      h.has_knife = True
+      h.twigs = 3
+      h.flint = 3
+      h.fiber_inventory = max(getattr(h, "fiber_inventory", 0.0), 3.0)
+      self.humans.append(h)
+    # Spawn a few randomly placed bandits on the outskirts
+    for _ in range(3):
+      bx = random.choice((random.uniform(90, 380), random.uniform(WIDTH - 380, WIDTH - 90)))
+      by = random.choice((random.uniform(90, 320), random.uniform(HEIGHT - 320, HEIGHT - 90)))
+      b = Human(bx, by, self.buildings[0], faction="bandit")
+      b.job = "bandit"
+      b.melee_weapon = "sword"
+      b.has_bow = True
+      b.arrows_left = 6
+      self.humans.append(b)
+    self.bell_alert_ticks: int = 0
 
     self.livestock = (
         [
@@ -282,6 +259,23 @@ class SimulationEngine:
             for _ in range(self.params.initial_bears)
         ]
     )
+    self._update_wolf_alpha()
+
+  def _update_wolf_alpha(self) -> None:
+    wolves = [p for p in self.predators if p.alive and p.species == "wolf"]
+    if not wolves:
+      return
+    alphas = [w for w in wolves if getattr(w, "is_alpha", False)]
+    if len(alphas) == 1:
+      return
+    for w in wolves:
+      w.is_alpha = False
+    leader = max(wolves, key=lambda w: (w.level, w.hp))
+    leader.is_alpha = True
+
+  @property
+  def day(self) -> int:
+    return (self.tick // DAY_LENGTH) + 1
 
   @property
   def phase(self) -> float:
@@ -374,11 +368,67 @@ class SimulationEngine:
     self.predators.append(Predator(x, y, species=species))
     self._collapsed.discard("predators")
 
+  def log_event(self, message: str) -> None:
+    entry = f"[Day {self.day}] {message}"
+    self.event_log.append(entry)
+    if len(self.event_log) > 25:
+      self.event_log = self.event_log[-25:]
+    print(entry)
+
+  def ring_town_bell(self) -> None:
+    self.bell_alert_ticks = 900
+    self.sfx.play("hit")
+    self.log_event("Town bell rung! Villagers sheltering, guards rallying.")
+    bell = next((b for b in self.buildings if b.kind == "town_bell"), None)
+    for h in self.humans:
+      if not h.alive or h.faction != "village":
+        continue
+      if h.job == "guard":
+        h.warned_danger = True
+        h.activity = "rallying to town bell!"
+        if bell is not None:
+          h.steer_toward(bell.x, bell.y, 2.0)
+      else:
+        h.inside_house = True
+        h.activity = "sheltering (town bell rung)"
+
   def dump_console_report(self, reason: str = "STATUS") -> None:
     print(
         f"[{reason} tick={self.tick}] H={len(self.humans)} Prey={len(self.prey)} "
         f"Live={len(self.livestock)} Pred={len(self.predators)} SmallRocks={len(self.small_rocks)}"
     )
+
+  def _step_animal_mating(self, pool, max_pop: int, factory) -> None:
+    if len(pool) >= max_pop:
+      return
+    newborns = []
+    for a in pool:
+      if not a.alive:
+        continue
+      if getattr(a, "sex", None) == "female" and not getattr(a, "pregnant", False):
+        if a.hunger > 45 and a.thirst > 45 and a.energy > 35:
+          for other in pool:
+            if (
+                other is not a
+                and other.alive
+                and other.species == a.species
+                and getattr(other, "sex", None) == "male"
+                and dist(a, other) < 38
+                and random.random() < 0.0012
+            ):
+              a.pregnant = True
+              a.gestation_ticks = 0
+              a.activity = f"expecting ({a.species})"
+              break
+      elif getattr(a, "pregnant", False):
+        a.gestation_ticks += 1
+        if a.gestation_ticks >= ANIMAL_GESTATION_DAYS * DAY_LENGTH:
+          a.pregnant = False
+          a.gestation_ticks = 0
+          child = factory(a)
+          child.activity = f"newborn {a.species}"
+          newborns.append(child)
+    pool.extend(newborns)
 
   def _check_collapses(self) -> None:
     for label, pop in (("humans", self.humans), ("prey", self.prey), ("predators", self.predators)):
@@ -393,6 +443,8 @@ class SimulationEngine:
       return
     self.tick += 1
     night = self.is_night
+    self.terrain.fade_footprints()
+    self._update_wolf_alpha()
 
     if len(self.foods) < self.params.max_foods and random.random() < self.params.food_spawn_chance:
       self.foods.append(Food.random_pos())
@@ -432,10 +484,15 @@ class SimulationEngine:
     campfires = [b for b in self.buildings if b.kind == "campfire" and b.completed]
     for b in self.buildings:
       if b.kind == "guard_tower" and b.completed:
+        manned = any(h.alive and h.faction == "village" and dist(h, b) <= b.radius + 22 for h in self.humans)
+        if not manned:
+          continue
         if b.cooldown > 0:
           b.cooldown -= 1
         else:
-          targets = [p for p in self.predators if p.alive and dist(b, p) < 235]
+          targets = [p for p in self.predators if p.alive and dist(b, p) < 235] + [
+              h for h in self.humans if h.alive and h.faction == "bandit" and dist(b, h) < 235
+          ]
           if targets:
             t = min(targets, key=lambda p: dist(b, p))
             ang = math.atan2(t.y - b.y, t.x - b.x)
@@ -444,6 +501,138 @@ class SimulationEngine:
             )
             self.sfx.play("bow")
             b.cooldown = 145
+
+    for h in self.humans:
+      if not h.alive:
+        continue
+      # Water pot usage: drink from carried pot when thirsty before running out
+      if h.thirst < 50 and getattr(h, "water_pots", 0) > 0 and getattr(h, "water_in_pots", 0.0) > 0:
+        drink = min(25.0, h.water_in_pots)
+        h.water_in_pots -= drink
+        h.thirst = min(100.0, h.thirst + drink * 0.9)
+        h.activity = "drinking from water pot"
+      # Stone age progression: craft stone axes from flint + twigs
+      if not getattr(h, "has_stone_axe", False) and self.tick % 90 == 0:
+        if h.craft_stone_axe():
+          self.economy.wood += 2
+      # Active blacksmith usage: forge gear upgrades & gain smithing skill
+      if self.tick % 240 == 0 and h.carried_ore >= 1.0:
+        smith = next((b for b in self.buildings if b.kind == "blacksmith" and b.completed), None)
+        if smith is not None and dist(h, smith) <= smith.radius + 32:
+          h.carried_ore -= 1.0
+          h.smithing_level += 1
+          if h.weapon_tier < 3:
+            h.weapon_tier += 1
+            h.melee_weapon = ("club", "bronze_sword", "iron_sword", "steel_sword")[h.weapon_tier]
+          if h.armor_type == "none":
+            h.armor_type = "leather"
+          elif h.armor_type == "leather" and h.smithing_level >= 3:
+            h.armor_type = "iron"
+          h.activity = f"forging at blacksmith (Smith Lv.{h.smithing_level})"
+      # Make camp and rest when tired so villagers don't die of exhaustion
+      if h.energy < 28 and not getattr(h, "player_controlled", False):
+        h.sleeping = True
+        h.energy = min(100.0, h.energy + 0.35)
+        h.activity = "making camp to rest"
+        continue
+      # Eat carried bread when hungry on trips
+      if h.hunger < 45 and getattr(h, "bread", 0) > 0:
+        h.bread -= 1
+        h.hunger = min(100.0, h.hunger + 35.0)
+        h.activity = "eating bread"
+      # Sip from carried waterskin when thirsty
+      if h.thirst < 45 and getattr(h, "waterskins", 0) > 0:
+        h.thirst = min(100.0, h.thirst + 25.0)
+        h.activity = "drinking from waterskin"
+      # Bleeding out mechanic
+      if getattr(h, "bleeding", False) and h.alive:
+        h.injury = min(100.0, h.injury + 0.04)
+        h.activity = "bleeding out! needs help"
+        if h.injury >= 100.0:
+          h.alive = False
+          h.death_reason = "bled out"
+          continue
+      # Helpful villagers tend to nearby bleeding/injured allies
+      if h.faction == "village" and getattr(h, "disposition", 0.0) > 15.0:
+        for ally in self.humans:
+          if ally is not h and ally.alive and ally.faction == "village" and getattr(ally, "bleeding", False):
+            d_ally = dist(h, ally)
+            if d_ally < 160:
+              if d_ally > 22:
+                h.steer_toward(ally.x, ally.y, 1.8)
+                h.activity = f"rushing to help {ally.name.split()[0]}"
+              else:
+                ally.bleeding = False
+                ally.injury = max(0.0, ally.injury - 15.0)
+                h.activity = f"bandaging {ally.name.split()[0]}"
+              break
+      # Very low disposition villagers can turn bandit or steal wealth
+      if h.faction == "village" and getattr(h, "disposition", 0.0) < -25.0 and self.tick % 900 == 0:
+        if random.random() < 0.08:
+          h.faction = "bandit"
+          h.job = "bandit"
+          h.activity = "turned bandit!"
+          self.log_event(f"{h.name} turned bandit!")
+      # Night shelter: go inside home house at night unless player controlled
+      if night and not getattr(h, "player_controlled", False) and h.home is not None:
+        if dist(h, h.home) <= h.home.radius + 26:
+          h.inside_house = True
+          h.sleeping = True
+          h._step_frames_left = 0
+          h._step_cooldown = 0
+          h.activity = "inside house for the night"
+      else:
+        h.inside_house = False
+      # Butcher can cut fish into fillets
+      if getattr(h, "fish_inventory", 0) > 0 and (h.job == "butcher" or getattr(h, "side_hustle", None) == "butcher"):
+        h.fish_inventory -= 1
+        h.fillets = getattr(h, "fillets", 0) + 2
+        h.activity = "butchering fish into fillets"
+      # Dedicated job station work
+      if h.job == "merchant":
+        stall = next((b for b in self.buildings if b.kind == "market_stall"), None)
+        if stall is not None and dist(h, stall) <= stall.radius + 26:
+          h.activity = "selling goods at market stall"
+      elif h.job == "mason":
+        shop = next((b for b in self.buildings if b.kind == "masonry"), None)
+        if shop is not None and dist(h, shop) <= shop.radius + 26:
+          h.activity = "working stone at masonry"
+      elif h.job == "brewmaster":
+        brew = next((b for b in self.buildings if b.kind == "brewery"), None)
+        if brew is not None and dist(h, brew) <= brew.radius + 26:
+          h.alcohol = getattr(h, "alcohol", 0) + (1 if self.tick % 600 == 0 else 0)
+          h.activity = "brewing alcohol at brewery"
+      # Sell fillets at market stall for wealth
+      if getattr(h, "fillets", 0) > 0:
+        for b in self.buildings:
+          if b.kind == "market_stall" and dist(h, b) <= b.radius + 26:
+            earned = h.fillets * 3.0
+            h.wealth = getattr(h, "wealth", 0.0) + earned
+            h.fillets = 0
+            h.activity = f"sold fish at market (+{earned:.0f}g)"
+            break
+      # Water pot/jug refill at well or water pool
+      if getattr(h, "water_pots", 0) > 0 and getattr(h, "water_in_pots", 0.0) < 100.0:
+        near_well = any(b.kind == "well" and dist(h, b) <= b.radius + 22 for b in self.buildings)
+        if near_well or any(dist(h, w) <= w.radius + 18 for w in self.waters):
+          h.water_in_pots = 100.0
+      # Reproduction: nearby male & female can conceive; 9-month (270 day) gestation
+      if getattr(h, "sex", None) == "female" and not getattr(h, "pregnant", False):
+        if h.hunger > 45 and h.thirst > 45 and h.energy > 35:
+          for other in self.humans:
+            if other is not h and other.alive and getattr(other, "sex", None) == "male":
+              if dist(h, other) < 42 and random.random() < 0.002:
+                h.pregnant = True
+                h.gestation_ticks = 0
+                h.activity = "expecting a child"
+                break
+      elif getattr(h, "pregnant", False):
+        h.gestation_ticks += 1
+        if h.gestation_ticks >= GESTATION_DAYS * DAY_LENGTH:
+          h.pregnant = False
+          h.gestation_ticks = 0
+          child = self.spawn_human(h.x + random.uniform(-10, 10), h.y + random.uniform(-10, 10), faction=h.faction)
+          child.activity = "newborn villager"
 
     for h in self.humans:
       h.update(
@@ -457,6 +646,9 @@ class SimulationEngine:
       a.update(self.prey, self.predators, self.foods, self.waters)
     for l in self.livestock:
       l.update(self.predators, self.waters)
+    self._step_animal_mating(self.prey, max_pop=90, factory=lambda a: Prey(a.x + random.uniform(-8, 8), a.y + random.uniform(-8, 8), a.species))
+    self._step_animal_mating(self.livestock, max_pop=60, factory=lambda a: Livestock(a.x + random.uniform(-8, 8), a.y + random.uniform(-8, 8), a.species, a.pen))
+    self._step_animal_mating(self.predators, max_pop=18, factory=lambda a: Predator(a.x + random.uniform(-8, 8), a.y + random.uniform(-8, 8), a.species))
     for p in self.predators:
       for fire in campfires:
         d = dist(p, fire)
@@ -470,7 +662,9 @@ class SimulationEngine:
       hit_pred = False
       for pred in self.predators:
         if pred.alive and dist(arrow, pred) < pred.radius + 4:
-          pred.hp -= arrow.damage
+          armor = getattr(pred, "arrow_resistance", 0.0)
+          eff_dmg = max(2.0, arrow.damage * (1.0 - armor))
+          pred.hp -= eff_dmg
           arrow.alive = False
           hit_pred = True
           self.anims.append(AttackAnim(pred.x, pred.y, arrow.angle, "hit", ttl=10, max_ttl=10, radius=14))
@@ -488,7 +682,8 @@ class SimulationEngine:
 
     for h in self.humans:
       if not h.alive:
-        self.corpses.append(Corpse("human", h.x, h.y, 45.0, 1.0))
+        cause = getattr(h, "death_reason", "unknown")
+        self.corpses.append(Corpse("human", h.x, h.y, 45.0, 1.0, cause=cause))
         if h.weapon_tier > 0:
           self.ground_items.append(GroundItem("sword", h.x + 6, h.y, 1.0))
         if h.has_bow:
@@ -499,13 +694,13 @@ class SimulationEngine:
           self.ground_items.append(GroundItem("hide", h.x, h.y + 6, h.hide_inventory))
     for a in self.prey:
       if not a.alive:
-        self.corpses.append(Corpse(a.species, a.x, a.y, a.food_value, a.hides))
+        self.corpses.append(Corpse(a.species, a.x, a.y, a.food_value, a.hides, cause=getattr(a, "death_reason", "unknown")))
     for l in self.livestock:
       if not l.alive:
-        self.corpses.append(Corpse(l.species, l.x, l.y, l.meat_value, 2.0))
+        self.corpses.append(Corpse(l.species, l.x, l.y, l.meat_value, 2.0, cause=getattr(l, "death_reason", "unknown")))
     for p in self.predators:
       if not p.alive:
-        self.corpses.append(Corpse(p.species, p.x, p.y, 65.0, 3.0))
+        self.corpses.append(Corpse(p.species, p.x, p.y, 65.0, 3.0, cause=getattr(p, "death_reason", "unknown")))
 
     for c in self.corpses:
       c.decay -= 0.012
@@ -531,4 +726,23 @@ class SimulationEngine:
     self.prey = [a for a in self.prey if a.alive]
     self.livestock = [l for l in self.livestock if l.alive]
     self.predators = [p for p in self.predators if p.alive]
+    if self.tick % 900 == 0:
+      cur_day = self.day
+      for tech, req_day, _ in self.tech_tree:
+        if cur_day >= req_day:
+          self.tech_unlocked.add(tech)
+      if not self.economy.build_queue:
+        existing_kinds = {b.kind for b in self.buildings}
+        for kind in ("lean_to", "well", "silo", "blacksmith", "market_stall", "masonry", "brewery"):
+          if kind not in existing_kinds and self.queue_building(kind):
+            break
+    # Organic shelter upgrade: lean_to -> a_frame -> shack -> cabin -> house
+    if self.tick % 2400 == 0:
+      chain = ("lean_to", "a_frame", "shack", "cabin", "house")
+      for b in self.buildings:
+        if b.kind in chain[:-1] and b.completed:
+          next_kind = chain[chain.index(b.kind) + 1]
+          b.kind = next_kind
+          b.active_task = f"upgraded to {next_kind}"
+          break
     self._check_collapses()

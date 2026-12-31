@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 @dataclass
 class Building:
-  kind: str  # house, town_hall, campfire, blacksmith, guard_tower, silo, warehouse, mill, tanning_shop, pen, church, tavern
+  kind: str  # house, town_hall, campfire, blacksmith, guard_tower, silo, warehouse, mill, bakery, tanning_shop, pen, church, tavern
   x: float
   y: float
   radius: float = 22.0
@@ -12,6 +12,8 @@ class Building:
   occupants: int = 0
   wheat_stored: float = 0.0
   flour_stored: float = 0.0
+  dough_stored: float = 0.0
+  bread_stored: float = 0.0
   wood_stored: float = 0.0
   ore_stored: float = 0.0
   hides_stored: float = 0.0

@@ -13,14 +13,22 @@ class HumanCombatMixin:
   def _move_human(self, mult: float, terrain: TerrainMap) -> None:
     ride_mult = 1.32 if (self.mounted_horse and self.mounted_horse.alive) else 1.0
     injury_mult = 0.65 if self.injury > 45 else (0.85 if self.injury > 10 else 1.0)
-    self.move(mult * ride_mult * injury_mult, terrain=terrain)
+    night_mult = (
+        (0.86 if self._near_fire else 0.60)
+        if self._is_night
+        else 1.0
+    )
+    self.move(mult * ride_mult * injury_mult * night_mult, terrain=terrain)
     if self.mounted_horse and self.mounted_horse.alive:
       self.mounted_horse.x = self.x - self.vx * 6
       self.mounted_horse.y = self.y - self.vy * 6
     else:
       self.mounted_horse = None
-    if random.random() < 0.30:
-      terrain.record_footstep(self.x, self.y)
+    last = self._last_footprint_pos
+    if last is None or math.hypot(self.x - last[0], self.y - last[1]) >= 10.0:
+      angle = math.atan2(self.vy, self.vx)
+      terrain.record_footstep(self.x, self.y, angle=angle)
+      self._last_footprint_pos = (self.x, self.y)
 
   def _try_mount_horse(self, humans, livestock, terrain: TerrainMap) -> bool:
     if self.mounted_horse is not None or not livestock or self.energy < 25:
@@ -36,13 +44,8 @@ class HumanCombatMixin:
     horse = min(horses, key=lambda l: dist(self, l))
     if dist(self, horse) > 160:
       return False
-    self.activity = "currently mounting a horse"
-    if dist(self, horse) > 14:
-      self.steer_toward(horse.x, horse.y, 1.2)
-      self._move_human(1.0, terrain)
-      return True
-    self.mounted_horse = horse
-    return False
+    self._set_goal("mount_horse", duration=240, target=horse, short_goal="mount a horse")
+    return True
 
   def _fire_aimed_arrow(
       self,

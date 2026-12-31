@@ -169,6 +169,7 @@ class Corpse:
   hides: float
   decay: float = 100.0
   radius: int = 7
+  cause: str = "unknown"
 
   @property
   def alive(self) -> bool:

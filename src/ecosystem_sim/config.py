@@ -7,11 +7,14 @@ WIDTH = 2400
 HEIGHT = 1520
 FPS = 60
 
-# Slower global pacing so step pushes read clearly
-SIM_TIME_SCALE = 0.28
+# Brisk natural human-scale pacing (use Tab/=/- for fast-forward)
+SIM_TIME_SCALE = 0.65
 
-DAY_LENGTH = 2400
-NIGHT_PHASE_START = 0.60
+# 2 real-time minutes per full day/night cycle at 1x (60 FPS)
+DAY_LENGTH = 7200
+NIGHT_PHASE_START = 0.62
+GESTATION_DAYS = 40
+ANIMAL_GESTATION_DAYS = 40
 
 TERRAIN_TILE_SIZE = 40
 
@@ -57,8 +60,21 @@ BUILDING_COSTS = {
     "silo": {"wood": 15, "ore": 4},
     "warehouse": {"wood": 22, "ore": 10},
     "mill": {"wood": 25, "ore": 12},
+    "bakery": {"wood": 22, "ore": 8},
     "tanning_shop": {"wood": 20, "ore": 6},
+    "market_stall": {"wood": 14, "ore": 2},
+    "well": {"wood": 10, "ore": 12},
+    "masonry": {"wood": 14, "ore": 18},
+    "brewery": {"wood": 22, "ore": 8},
+    "town_bell": {"wood": 12, "ore": 16},
     "pen": {"wood": 12, "ore": 0},
+}
+
+ARROW_TIERS = {
+    "flint": {"smithing": 0, "damage": 18.0},
+    "bronze": {"smithing": 2, "damage": 26.0},
+    "iron": {"smithing": 4, "damage": 35.0},
+    "steel": {"smithing": 7, "damage": 48.0},
 }
 
 
@@ -79,9 +95,9 @@ class SimParams:
   initial_houses: int = 3
   initial_rabbits: int = 36
   initial_deer: int = 28
-  initial_wolves: int = 7
-  initial_lions: int = 4
-  initial_bears: int = 3
+  initial_wolves: int = 3
+  initial_lions: int = 1
+  initial_bears: int = 1
   initial_cows: int = 8
   initial_pigs: int = 10
   initial_horses: int = 8

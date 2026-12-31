@@ -20,6 +20,8 @@ class TerrainMap:
     self.tiles: list[list[str]] = []
     self.density: list[list[float]] = []  # trees/rocks clutter
     self.road_wear: list[list[float]] = []  # 0.0 -> 1.0
+    self.footprints: list[list[float]] = []  # [x, y, angle, alpha]
+    self._foot_side: int = 1
 
     for r in range(self.rows):
       row_t = []
@@ -58,9 +60,29 @@ class TerrainMap:
     c, r = self._cell(x, y)
     return self.road_wear[r][c]
 
-  def record_footstep(self, x: float, y: float, amount: float = 0.012) -> None:
+  def record_footstep(
+      self,
+      x: float,
+      y: float,
+      angle: float = 0.0,
+      amount: float = 0.014,
+  ) -> None:
     c, r = self._cell(x, y)
     self.road_wear[r][c] = min(1.0, self.road_wear[r][c] + amount)
+    perp_x = -math.sin(angle) * 2.4 * self._foot_side
+    perp_y = math.cos(angle) * 2.4 * self._foot_side
+    self._foot_side *= -1
+    self.footprints.append([x + perp_x, y + perp_y, angle, 1.0])
+    if len(self.footprints) > 450:
+      del self.footprints[: len(self.footprints) - 450]
+
+  def fade_footprints(self, rate: float = 0.0018) -> None:
+    kept = []
+    for fp in self.footprints:
+      fp[3] -= rate
+      if fp[3] > 0.05:
+        kept.append(fp)
+    self.footprints = kept
 
   def speed_multiplier(self, x: float, y: float) -> float:
     c, r = self._cell(x, y)
