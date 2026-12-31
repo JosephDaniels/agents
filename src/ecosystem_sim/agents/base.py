@@ -27,6 +27,7 @@ class Agent:
     self.safety = 100.0
     self.alive = True
     self.state = "idle"
+    self.activity = "currently walking"
 
     self.level = 1
     self.xp = 0.0

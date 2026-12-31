@@ -5,9 +5,12 @@ from .config import BUILDING_COSTS
 
 @dataclass
 class VillageEconomy:
-  wood: float = 45.0
-  ore: float = 30.0
-  food_stock: float = 30.0
+  wood: float = 65.0
+  ore: float = 40.0
+  wheat: float = 35.0
+  flour: float = 10.0
+  hides: float = 5.0
+  food_stock: float = 40.0
   build_queue: list[Building] = field(default_factory=list)
 
   def can_afford_building(self, kind: str) -> bool:
@@ -22,7 +25,17 @@ class VillageEconomy:
     cost = BUILDING_COSTS[kind]
     self.wood -= cost["wood"]
     self.ore -= cost["ore"]
-    self.build_queue.append(Building(kind=kind, x=x, y=y, progress=0.0))
+    radius = 38.0 if kind == "pen" else 24.0
+    self.build_queue.append(
+        Building(
+            kind=kind,
+            x=x,
+            y=y,
+            radius=radius,
+            progress=0.0,
+            active_task="awaiting builders",
+        )
+    )
     return True
 
   def can_craft_arrows(self) -> bool:
